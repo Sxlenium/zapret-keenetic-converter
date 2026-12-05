@@ -5,7 +5,9 @@
 [Скачать для Windows](https://github.com/Sxlenium/zapret-keenetic-converter/releases/latest) · [Быстрый старт](#быстрый-старт) · [Возможности](#возможности-051) · [Инструкции](#документация)
 
 > [!IMPORTANT]
-> Это независимый конвертер. Он не устанавливает Flowseal на роутер и не входит в состав проектов [Flowseal](https://github.com/flowseal/zapret-discord-youtube) или [nfqws2-keenetic](https://github.com/nfqws/nfqws2-keenetic). Результат зависит от провайдера, версии nfqws2 и настроек сети. Перед установкой сохраните рабочую конфигурацию роутера.
+> **Совместимость.** Работа конвертера 0.5.1 проверена только с версией 2.0.0 проекта Flowseal zapret-discord-youtube. Совместимость с более ранними версиями не гарантируется.
+
+Это независимый конвертер. Он не устанавливает Flowseal на роутер и не входит в состав проектов [Flowseal](https://github.com/flowseal/zapret-discord-youtube) или [nfqws2-keenetic](https://github.com/nfqws/nfqws2-keenetic). Результат зависит от провайдера, версии nfqws2 и настроек сети. Перед установкой сохраните рабочую конфигурацию роутера.
 
 ## Быстрый старт
 
