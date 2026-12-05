@@ -56,7 +56,11 @@ end
 # shell quotes. Encode the source as hex to keep a single argv item and avoid
 # backslash interpretation by different shells' echo implementations.
 # Decoding/compilation happens once at startup, never on the packet path.
-HOSTFAKESPLIT_INIT = (
-    '--lua-init=assert(load((("' + HOSTFAKESPLIT_ALT1.encode("ascii").hex()
-    + '"):gsub("..",function(cc)return(string.char(tonumber(cc,16)))end))))()'
-)
+def inline_lua(source: bytes) -> str:
+    # Lua long strings keep both literals intact when the web editor rewrites
+    # a shell assignment. Hex digits cannot contain the closing delimiter.
+    return ("--lua-init=assert(load((([[" + source.hex()
+            + "]]):gsub([[..]],function(cc)return(string.char(tonumber(cc,16)))end))))()")
+
+
+HOSTFAKESPLIT_INIT = inline_lua(HOSTFAKESPLIT_ALT1.encode("ascii"))

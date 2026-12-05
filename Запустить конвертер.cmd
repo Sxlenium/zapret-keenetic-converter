@@ -39,7 +39,7 @@ goto launch_failed
 
 :python_not_found
 echo.
-echo Python 3.9 or newer was not found.
+echo Python 3.10 or newer was not found.
 echo Install Python from https://www.python.org/downloads/
 echo Enable the "Add Python to PATH" option during installation.
 echo.

@@ -5,11 +5,12 @@ import getpass
 import json
 import os
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from . import __version__
 from .converter import ConversionError, ConverterSettings, convert
-from .deployer import DeploymentError, DeploymentSettings, deploy_bundle, deployment_report
+from .deployer import DeploymentError, DeploymentSettings, config_diff, InstallationCancelled, deploy_bundle, deployment_report, read_router_snapshot
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,7 +20,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("source", type=Path, help="каталог распакованного zapret-discord-youtube")
     parser.add_argument("profile", help="имя .bat-профиля, например 'general (ALT11).bat'")
-    parser.add_argument("-o", "--output", type=Path, required=True, help="новый или пустой выходной каталог")
+    parser.add_argument("-o", "--output", type=Path, help="новый или пустой выходной каталог")
+    parser.add_argument("--dry-run", action="store_true", help="показать конфиг без установки и сохранения комплекта")
     parser.add_argument("--target", choices=("keenetic", "openwrt"), default="keenetic")
     parser.add_argument("--interface", default="eth3", help="WAN-интерфейс роутера (по умолчанию: eth3)")
     parser.add_argument(
@@ -35,6 +37,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="loaded использует ipset-all.txt.backup, если основной список пуст или отключён заглушкой",
     )
     parser.add_argument("--no-ipv6", action="store_true", help="отключить обработку IPv6")
+    parser.add_argument("--list-mode", choices=("source", "router"), default="source",
+                        help="source: списки Flowseal; router: сохранить списки и режим автообнаружения роутера")
+    parser.add_argument("--router-config", type=Path,
+                        help="сохранённый nfqws2.conf для ручной конвертации со списками роутера")
     parser.add_argument("--policy-name", default="nfqws", help="имя политики доступа Keenetic")
     parser.add_argument("--policy-exclude", action="store_true", help="обрабатывать всех, кроме устройств политики")
     parser.add_argument("--queue-num", type=int, default=300, help="номер NFQUEUE (по умолчанию: 300)")
@@ -75,9 +81,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.dry_run:
+        if args.install or args.archive or args.output:
+            parser.error("--dry-run несовместим с --install, --archive и --output")
+        with TemporaryDirectory() as temporary:
+            args.output = Path(temporary)
+            return run(args)
+    if not args.output:
+        parser.error("укажите каталог --output или выберите --dry-run")
+    return run(args)
+
+
+def run(args: argparse.Namespace) -> int:
     if args.install and args.target != "keenetic":
         print("Ошибка: автоматическая установка через Web API поддерживается только для Keenetic", file=sys.stderr)
+        return 2
+    if args.list_mode == "router" and (args.target != "keenetic" or args.install_mode == "hybrid"):
+        print("Ошибка: списки роутера доступны для Keenetic без гибридного режима", file=sys.stderr)
+        return 2
+    if args.router_config and (args.list_mode != "router" or args.install):
+        print("Ошибка: --router-config нужен только для ручного режима --list-mode router", file=sys.stderr)
         return 2
     password = ""
     if args.install:
@@ -91,6 +116,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
     try:
+        snapshot = template = None
+        if args.install and args.list_mode == "router":
+            snapshot, template = read_router_snapshot(DeploymentSettings(
+                bundle=args.output, router_url=args.router_url, username=args.router_user,
+                password=password, timeout=args.router_timeout,
+            ))
         result = convert(
             ConverterSettings(
                 source=args.source,
@@ -108,12 +139,20 @@ def main(argv: list[str] | None = None) -> int:
                 archive=args.archive,
                 tls_fake_mode=args.tls_fake_mode,
                 fake_repeats_limit=args.fake_repeats_limit,
+                list_mode=args.list_mode,
+                router_config=args.router_config,
+                router_config_text=snapshot,
+                router_template_text=template,
             )
         )
-    except (ConversionError, OSError) as error:
+    except (ConversionError, DeploymentError, OSError) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 2
 
+    if args.dry_run:
+        preview = result.output / "web-import" / "nfqws2.conf" if args.target == "keenetic" else result.config
+        print(preview.read_text(encoding="utf-8"))
+        return 0
     print(f"Готово: {result.output}")
     print(f"Профили: {result.profiles_written}/{result.profiles_read}; предупреждения: {result.warning_count}")
     print(f"Конфиг: {result.config}")
@@ -121,6 +160,10 @@ def main(argv: list[str] | None = None) -> int:
     if result.archive:
         print(f"Архив: {result.archive}")
     if args.install:
+        def review(current, proposed, lists):
+            print(config_diff(current, proposed))
+            print("Списки для записи: " + (", ".join(lists) or "нет"))
+            return input("Установить и перезапустить nfqws2? [да/нет] ").strip().lower() in {"да", "yes", "y"}
         try:
             deployment = deploy_bundle(
                 DeploymentSettings(
@@ -132,9 +175,14 @@ def main(argv: list[str] | None = None) -> int:
                     backup_root=args.backup_dir,
                     timeout=args.router_timeout,
                     check_services=args.check_services,
+                    list_mode=args.list_mode,
                 ),
+                review=review if sys.stdin.isatty() else None,
                 progress=lambda message: print(f"[роутер] {message}"),
             )
+        except (InstallationCancelled, EOFError):
+            print("Установка отменена.")
+            return 0
         except (DeploymentError, OSError) as error:
             print(f"Ошибка установки: {error}", file=sys.stderr)
             print(f"Конвертированный результат сохранён: {result.output}", file=sys.stderr)

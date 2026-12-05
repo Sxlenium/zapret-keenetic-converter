@@ -9,11 +9,24 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from .compat import HOSTFAKESPLIT_INIT
+from .hybrid import _assignment
+from .router_lists import RouterConfigError, build_router_config, config_digest
 
 
 class ConversionError(RuntimeError):
     """The source profile cannot be converted safely."""
+
+
+def _copy_asset(source: Path, destination: Path) -> None:
+    try:
+        shutil.copy2(source, destination)
+    except OSError as error:
+        # CopyFile2 on Windows sometimes omits both paths from its exception.
+        raise ConversionError(
+            f"Не удалось скопировать файл.\n"
+            f"Откуда: {source}\nКуда: {destination}\n"
+            f"Причина: {error}"
+        ) from error
 
 
 @dataclass(frozen=True)
@@ -54,6 +67,10 @@ class ConverterSettings:
     archive: bool = False
     tls_fake_mode: str = "source"
     fake_repeats_limit: int | None = None
+    list_mode: str = "source"
+    router_config: Path | None = None
+    router_config_text: str | None = field(default=None, repr=False)
+    router_template_text: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -67,6 +84,7 @@ class ConversionResult:
     tcp_ports: list[str]
     udp_ports: list[str]
     diagnostics: list[Diagnostic] = field(default_factory=list)
+    list_mode: str = "source"
 
     @property
     def warning_count(self) -> int:
@@ -161,9 +179,28 @@ def _read_batch(path: Path) -> str:
     raise ConversionError(f"Не удалось определить кодировку файла: {path}")
 
 
-def parse_batch(path: Path) -> tuple[list[Option], list[list[Option]]]:
+def parse_batch(path: Path, source: Path | None = None) -> tuple[list[Option], list[list[Option]]]:
     text = _read_batch(path).replace("\r\n", "\n")
     text = re.sub(r"\^\s*\n", " ", text)
+    native = re.search(r'(?im)^\s*start\s+[^\n]*?%BIN%winws2\.exe"', text)
+    if native:
+        from .native import split_options, youtube_ws, ws_profile
+        command = text[native.end():].splitlines()[0]
+        mode = youtube_ws(source or path.parent) if "%YoutubeWSProfile%" in command else "disabled"
+        command = command.replace("%YoutubeWSOptions%", "").replace("%YoutubeWSProfile%", "--ws-placeholder")
+        native_options = []
+        for match in OPTION_RE.finditer(command):
+            key, value = match.groups()
+            if key == "ws-placeholder":
+                if mode != "disabled":
+                    native_options.extend(ws_profile(mode))
+                    native_options.append(Option("new", None))
+                continue
+            if value and value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            native_options.append(Option(key.lower(), value))
+        base, profiles = split_options(native_options)
+        return [Option("ws-mode", mode), *base], profiles
     match = WINWS_RE.search(text)
     if not match:
         raise ConversionError(f"В {path.name} не найден запуск winws.exe")
@@ -207,13 +244,16 @@ def _last(options: Sequence[Option], name: str, default: str | None = None) -> s
     return values[-1] if values else default
 
 
-def _replace_variables(value: str, settings: ConverterSettings) -> str:
+def _replace_variables(value: str, settings: ConverterSettings, ranges=None) -> str:
     game_enabled = {
         "disabled": {"gamefiltertcp": "12", "gamefilterudp": "12"},
         "all": {"gamefiltertcp": "1024-65535", "gamefilterudp": "1024-65535"},
         "tcp": {"gamefiltertcp": "1024-65535", "gamefilterudp": "12"},
         "udp": {"gamefiltertcp": "12", "gamefilterudp": "1024-65535"},
     }[settings.game_filter]
+    for key, ports in (ranges or {}).items():
+        if game_enabled[key] != "12":
+            game_enabled[key] = ports
     replacements = {
         "bin": str(settings.source / "bin") + "\\",
         "lists": str(settings.source / "lists") + "\\",
@@ -229,9 +269,9 @@ def _replace_variables(value: str, settings: ConverterSettings) -> str:
     return VAR_RE.sub(replace, value)
 
 
-def _resolved_options(options: Sequence[Option], settings: ConverterSettings) -> list[Option]:
+def _resolved_options(options: Sequence[Option], settings: ConverterSettings, ranges=None) -> list[Option]:
     return [
-        Option(item.name, _replace_variables(item.value, settings) if item.value is not None else None)
+        Option(item.name, _replace_variables(item.value, settings, ranges) if item.value is not None else None)
         for item in options
     ]
 
@@ -266,6 +306,7 @@ class _Bundle:
         self.diagnostics = diagnostics
         self.router_root = "/opt/etc/nfqws2" if settings.target == "keenetic" else "/etc/nfqws2"
         self.blobs: dict[Path, tuple[str, str]] = {}
+        self.ipset_choices = {}
         self.copied: dict[Path, Path] = {}
         self.missing_reported: set[tuple[str, Path]] = set()
 
@@ -302,13 +343,19 @@ class _Bundle:
         _, source = parsed
         if not source.is_absolute():
             source = self.settings.source / source
-        source = self._choose_ipset(source)
+        if self.settings.list_mode == "router":
+            # Only retain the source scope's identity for the config merger.
+            # No Windows list content is read or included in the bundle.
+            return f"{self.router_root}/lists/{source.name}"
+        if source not in self.ipset_choices:
+            self.ipset_choices[source] = self._choose_ipset(source)
+        source = self.ipset_choices[source]
         destination_name = "ipset-all.txt" if source.name.endswith(".backup") else source.name
         destination = self.settings.output / "lists" / destination_name
         if source.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
             if destination not in self.copied.values():
-                shutil.copy2(source, destination)
+                _copy_asset(source, destination)
                 self.copied[source] = destination
         else:
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -375,7 +422,7 @@ class _Bundle:
             destination = self.settings.output / "blobs" / destination_name
             destination.parent.mkdir(parents=True, exist_ok=True)
             if destination not in self.copied.values():
-                shutil.copy2(source, destination)
+                _copy_asset(source, destination)
                 self.copied[source] = destination
         return self.blobs[source][0]
 
@@ -518,12 +565,16 @@ def _translate_profile(
     for mode in modes:
         if mode == "fake":
             specs = list(fake_specs)
-            if not specs:
-                specs = [
-                    ("builtin", payload, tls_mod_default if payload == "tls_client_hello" else None, BUILTIN_BLOBS.get(payload, "0x00"))
-                    for payload in inferred_payloads
-                    if payload not in {"all", "known"}
-                ]
+            # An explicit HTTP/unknown fake replaces only that payload's default.
+            # winws still uses its built-in TLS fake when --fake-tls is absent.
+            defaults = _inferred_payloads(options, False) if specs else inferred_payloads
+            explicit_payloads = {spec[1] for spec in specs}
+            specs.extend(
+                ("builtin", payload, tls_mod_default if payload == "tls_client_hello" else None,
+                 BUILTIN_BLOBS.get(payload, "0x00"))
+                for payload in defaults
+                if payload not in {"all", "known"} and payload not in explicit_payloads
+            )
             if not specs:
                 specs = [("builtin", "known", None, "0x00")]
             cloned_tls = False
@@ -662,6 +713,7 @@ def _render_config(
     profiles: Sequence[ConvertedProfile],
     tcp_ports: Sequence[str],
     udp_ports: Sequence[str],
+    extra_base: Sequence[str] = (),
 ) -> str:
     custom_lines: list[str] = []
     for index, profile in enumerate(profiles[:-1]):
@@ -673,8 +725,10 @@ def _render_config(
         f"--lua-init=@{bundle.router_root}/lua/zapret-lib.lua",
         f"--lua-init=@{bundle.router_root}/lua/zapret-antidpi.lua",
         *bundle.blob_declarations(),
+        *extra_base,
     ]
     if any(arg.startswith("--lua-desync=zk_hostfakesplit_alt1") for profile in profiles for arg in profile.arguments):
+        from .compat import HOSTFAKESPLIT_INIT
         base.append(HOSTFAKESPLIT_INIT)
     tcp = ",".join(port.replace("-", ":") for port in tcp_ports)
     udp = ",".join(port.replace("-", ":") for port in udp_ports)
@@ -749,7 +803,7 @@ def _render_web_import(config_text: str, settings: ConverterSettings, bundle: _B
         if destination.parent != output_lists:
             continue
         web_name = _web_list_filename(source, destination, used_names)
-        shutil.copy2(destination, web_lists / web_name)
+        _copy_asset(destination, web_lists / web_name)
         web_config = web_config.replace(
             f"{bundle.router_root}/lists/{destination.name}",
             f"{bundle.router_root}/lists/{web_name}",
@@ -759,6 +813,14 @@ def _render_web_import(config_text: str, settings: ConverterSettings, bundle: _B
     config_path = web_root / "nfqws2.conf"
     config_path.write_text(web_config, encoding="utf-8", newline="\n")
     names = "\n".join(f"- `{name}`" for name in list_files) or "- Списки этому профилю не требуются."
+    if settings.list_mode == "router":
+        names = "Используются существующие списки роутера; создавать и загружать списки не нужно."
+    list_step = (
+        "Списки роутера оставьте без изменений: этот результат содержит только новый конфиг."
+        if settings.list_mode == "router" else
+        "Откройте **Списки** и создайте перечисленные ниже файлы (имена без `.list`). "
+        "Вставьте содержимое одноимённых файлов из `lists/` и сохраните."
+    )
     readme = f"""# Импорт через nfqws-keenetic-web
 
 Этот каталог предназначен для вкладок веб-интерфейса `nfqws-keenetic-web`.
@@ -769,15 +831,13 @@ def _render_web_import(config_text: str, settings: ConverterSettings, bundle: _B
 
 1. Прочитайте `../REPORT.md` и проверьте значение `ISP_INTERFACE`.
 2. Сохраните резервную копию текущего конфига роутера.
-3. Откройте **Списки** и для каждого имени ниже нажмите **Создать новый файл**.
-   Введите имя **без `.list`**, создайте файл, вставьте содержимое одноимённого
-   файла из папки `lists/` и нажмите **Сохранить**.
+3. {list_step}
 4. Откройте **Настройки → nfqws2.conf**. Выделите весь старый текст, замените
    содержимым этого `nfqws2.conf` и нажмите **Сохранить**.
 5. Откройте **Логи**, убедитесь, что конфиг принят и служба запущена. Затем
    проверяйте сайты с устройства, на котором выключены локальные Zapret/VPN.
 
-Создать в веб-интерфейсе нужно следующие списки:
+Списки:
 
 {names}
 
@@ -796,6 +856,7 @@ def _render_report(
     tcp_ports: Sequence[str],
     udp_ports: Sequence[str],
     diagnostics: Sequence[Diagnostic],
+    interface: str | None = None,
 ) -> str:
     rows = []
     for item in diagnostics:
@@ -806,7 +867,8 @@ def _render_report(
     service = "service nfqws2-keenetic restart"
     web_note = (
         "\nДля установки только через веб-интерфейс используйте `web-import/nfqws2.conf` "
-        "и файлы из `web-import/lists/`. Не вставляйте весь конфиг в поле "
+        + ("без загрузки списков. " if settings.list_mode == "router" else "и файлы из `web-import/lists/`. ")
+        + "Не вставляйте весь конфиг в поле "
         "«Пользовательская стратегия».\n"
         if settings.target == "keenetic"
         else ""
@@ -815,12 +877,13 @@ def _render_report(
 
 - Исходник: `{profile_path}`
 - Цель: `{settings.target}`
-- WAN-интерфейс: `{settings.interface}`
+- WAN-интерфейс: `{interface or settings.interface}`
 - Прочитано профилей: {profiles_read}
-- Записано профилей: {profiles_written}
+- {"Транслировано профилей Flowseal до адаптации списков" if settings.list_mode == "router" else "Записано профилей"}: {profiles_written}
 - TCP-порты: `{','.join(tcp_ports) or '(отключены)'}`
 - UDP-порты: `{','.join(udp_ports) or '(отключены)'}`
 - TLS fake: `{settings.tls_fake_mode}`; лимит повторов: `{settings.fake_repeats_limit or 'исходный'}`
+- Списки: `{settings.list_mode}` (router — существующие списки и режим роутера)
 - Целевая совместимость: nfqws2-keenetic 1.2.8 / zapret2 v1.0.5.2; эффективность проверяется на роутере.
 
 ## Диагностика
@@ -831,7 +894,7 @@ def _render_report(
 
 1. Установите актуальный пакет `nfqws2-keenetic` штатным способом.
 2. Сохраните резервную копию `{root}/nfqws2.conf`.
-3. Скопируйте содержимое этой папки в `{root}` с сохранением каталогов `lists/` и `blobs/`.
+3. {"Скопируйте только nfqws2.conf и blobs/; списки на роутере не заменяйте." if settings.list_mode == "router" else f"Скопируйте содержимое этой папки в {root} с сохранением каталогов lists/ и blobs/."}
 4. Не заменяйте штатный init-скрипт пакета.
 5. Выполните `{service}` и проверьте `service nfqws2-keenetic status`.
 {web_note}
@@ -858,6 +921,16 @@ def convert(settings: ConverterSettings) -> ConversionResult:
         raise ConversionError("game_filter должен быть disabled, all, tcp или udp")
     if settings.ipset_mode not in {"loaded", "current"}:
         raise ConversionError("ipset_mode должен быть loaded или current")
+    if settings.list_mode not in {"source", "router"}:
+        raise ConversionError("list_mode должен быть source или router")
+    snapshot = settings.router_config_text
+    if settings.list_mode == "router":
+        if settings.target != "keenetic":
+            raise ConversionError("Списки роутера поддерживаются для Keenetic")
+        if settings.router_config is not None:
+            snapshot = settings.router_config.read_text(encoding="utf-8-sig")
+        if not snapshot:
+            raise ConversionError("Для списков роутера нужен сохранённый конфиг nfqws2.conf или чтение при автоустановке")
     if settings.tls_fake_mode not in {"source", "clone"}:
         raise ConversionError("tls_fake_mode должен быть source или clone")
     if settings.fake_repeats_limit is not None and (
@@ -877,8 +950,11 @@ def convert(settings: ConverterSettings) -> ConversionResult:
     if not profile_path.is_file():
         raise ConversionError(f"Профиль не найден: {profile_path}")
 
-    _, raw_profiles = parse_batch(profile_path)
-    resolved_profiles = [_resolved_options(profile, settings) for profile in raw_profiles]
+    base_options, raw_profiles = parse_batch(profile_path, settings.source)
+    native = any(item.name == "ws-mode" for item in base_options)
+    from .native import NativeProfile, game_ranges
+    ranges = game_ranges(settings.source) if native else {}
+    resolved_profiles = [_resolved_options(profile, settings, ranges) for profile in raw_profiles]
     diagnostics: list[Diagnostic] = []
 
     if settings.output.exists() and any(settings.output.iterdir()):
@@ -886,9 +962,10 @@ def convert(settings: ConverterSettings) -> ConversionResult:
     settings.output.mkdir(parents=True, exist_ok=True)
     bundle = _Bundle(settings, diagnostics)
 
+    importer = NativeProfile(base_options, bundle) if native else None
     converted: list[ConvertedProfile] = []
     for number, profile in enumerate(resolved_profiles, start=1):
-        item = _translate_profile(profile, number, bundle, diagnostics)
+        item = importer.profile(profile, number) if importer else _translate_profile(profile, number, bundle, diagnostics)
         if item is not None and item.arguments:
             converted.append(item)
 
@@ -896,6 +973,12 @@ def convert(settings: ConverterSettings) -> ConversionResult:
         raise ConversionError("После конвертации не осталось ни одного рабочего профиля")
     tcp_ports = _collect_ports(resolved_profiles, "tcp")
     udp_ports = _collect_ports(resolved_profiles, "udp")
+    if native:
+        from .router_lists import _port_union
+        for transport, ports in (("tcp", tcp_ports), ("udp", udp_ports)):
+            capture = _last(base_options, f"wf-{transport}-out", "") or ""
+            active = [p for p in _replace_variables(capture, settings, ranges).split(",") if p and p != "12"]
+            ports[:] = [p.replace(":", "-") for p in _port_union(",".join(active)).split(",") if p]
     for transport, ports in (("TCP", tcp_ports), ("UDP", udp_ports)):
         multiport_slots = sum(2 if "-" in port or ":" in port else 1 for port in ports)
         if multiport_slots > 15:
@@ -910,23 +993,39 @@ def convert(settings: ConverterSettings) -> ConversionResult:
         messages = "; ".join(item.message for item in diagnostics if item.level == "warning")
         raise ConversionError(f"Строгий режим: {messages}")
 
-    config_text = _render_config(settings, bundle, converted, tcp_ports, udp_ports)
+    config_text = _render_config(settings, bundle, converted, tcp_ports, udp_ports, importer.base if importer else ())
     config_path = settings.output / "nfqws2.conf"
     config_path.write_text(config_text, encoding="utf-8", newline="\n")
-    _render_web_import(config_text, settings, bundle)
+    web_config_path = _render_web_import(config_text, settings, bundle)
+    if settings.list_mode == "router":
+        try:
+            adapted = build_router_config(snapshot, config_text, template=settings.router_template_text)
+            web_adapted = build_router_config(snapshot, web_config_path.read_text(encoding="utf-8"),
+                                              template=settings.router_template_text)
+        except RouterConfigError as error:
+            raise ConversionError(str(error)) from error
+        config_path.write_text(adapted.config, encoding="utf-8", newline="\n")
+        web_config_path.write_text(web_adapted.config, encoding="utf-8", newline="\n")
+        diagnostics.extend(Diagnostic("info", "router-lists", note) for note in adapted.notes)
+        tcp_ports = [value for value in _assignment(adapted.config, "TCP_PORTS").value.split(",") if value]
+        udp_ports = [value for value in _assignment(adapted.config, "UDP_PORTS").value.split(",") if value]
 
     report_text = _render_report(
-        settings, profile_path, len(raw_profiles), len(converted), tcp_ports, udp_ports, diagnostics
+        settings, profile_path, len(raw_profiles), len(converted), tcp_ports, udp_ports, diagnostics,
+        interface=_assignment(adapted.config, "ISP_INTERFACE").value if settings.list_mode == "router" else None,
     )
     report_path = settings.output / "REPORT.md"
     report_path.write_text(report_text, encoding="utf-8", newline="\n")
     machine_report = {
         "source": str(profile_path),
+        "engine": "winws2" if native else "winws",
         "target": settings.target,
         "profiles_read": len(raw_profiles),
         "profiles_written": len(converted),
         "tls_fake_mode": settings.tls_fake_mode,
         "fake_repeats_limit": settings.fake_repeats_limit,
+        "list_mode": settings.list_mode,
+        "router_config_sha256": config_digest(snapshot) if settings.list_mode == "router" else None,
         "tcp_ports": tcp_ports,
         "udp_ports": udp_ports,
         "diagnostics": [asdict(item) for item in diagnostics],
@@ -946,4 +1045,5 @@ def convert(settings: ConverterSettings) -> ConversionResult:
         tcp_ports,
         udp_ports,
         diagnostics,
+        settings.list_mode,
     )

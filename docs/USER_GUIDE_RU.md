@@ -54,7 +54,7 @@
 ### На компьютере
 
 - Windows 10/11, Linux или macOS;
-- Python 3.9 или новее;
+- Python 3.10 или новее;
 - этот проект с конвертером;
 - полностью распакованный `zapret-discord-youtube`, включая каталоги `bin/` и `lists/`;
 - свободное место для выходного комплекта и, при необходимости, ZIP-архива.
@@ -264,7 +264,7 @@ ifconfig
 py -3 --version
 ```
 
-Подходит Python 3.9 и новее. Если команда `py` отсутствует, попробуйте:
+Подходит Python 3.10 и новее. Если команда `py` отсутствует, попробуйте:
 
 ```powershell
 python --version
@@ -399,6 +399,8 @@ py -3 -m zapret_keenetic `
 | `--game-filter udp` | — | только игровой UDP |
 | `--ipset-mode loaded` | `loaded` | при пустом `ipset-all.txt` взять наполненный `.backup` |
 | `--ipset-mode current` | — | использовать ровно текущий `ipset-all.txt` |
+| `--list-mode router` | `source` | стратегия Flowseal со списками и режимом автообнаружения роутера |
+| `--router-config FILE` | — | сохранённый nfqws2.conf для ручного переноса; при `--install` читается автоматически |
 | `--no-ipv6` | выключен | записать `IPV6_ENABLED=0` |
 | `--policy-name NAME` | `nfqws` | имя политики доступа Keenetic |
 | `--policy-exclude` | выключен | обрабатывать всех, кроме устройств политики |
@@ -756,7 +758,7 @@ service nfqws2-keenetic start
 
 ### `py` или `python` не найден
 
-Python не установлен или не добавлен в `PATH`. Установите Python 3.9+ и перезапустите PowerShell.
+Python не установлен или не добавлен в `PATH`. Установите Python 3.10+ и перезапустите PowerShell.
 
 ### `No module named zapret_keenetic`
 

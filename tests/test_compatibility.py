@@ -13,15 +13,52 @@ from zapret_keenetic.hybrid import _assignment, build_hybrid_keenetic_config
 
 
 class CompatibilityTest(unittest.TestCase):
-    def convert_options(self, options: str, *, strict: bool = True, **settings):
+    def convert_options(self, options: str, *, strict: bool = True, ports: str = "80,443", **settings):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         source = root / "source"
         source.mkdir()
-        (source / "test.bat").write_text('winws.exe --filter-tcp=80,443 ' + options, encoding="utf-8")
+        (source / "test.bat").write_text(f'winws.exe --filter-tcp={ports} ' + options, encoding="utf-8")
         result = convert(ConverterSettings(source, "test.bat", root / "out", strict=strict, **settings))
         return result, result.config.read_text(encoding="utf-8")
+
+    def test_custom_http_fake_does_not_remove_default_tls_fake(self):
+        for ports in ("80,443", "80,443,8443"):
+            with self.subTest(ports=ports):
+                result, config = self.convert_options(
+                    "--dpi-desync=fake,multisplit --dpi-desync-fooling=ts "
+                    "--dpi-desync-repeats=8 --dpi-desync-split-pos=1 "
+                    "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com "
+                    "--dpi-desync-fake-http=0x160301",
+                    ports=ports,
+                )
+                tls_fake = ("--lua-desync=fake:blob=fake_default_tls:tcp_ts=-600000"
+                            ":repeats=8:tls_mod=rnd,dupsid,sni=www.google.com")
+                for path in (result.config, result.output / "web-import/nfqws2.conf"):
+                    text = path.read_text(encoding="utf-8")
+                    self.assertIn(tls_fake, text)
+                    self.assertIn("--payload=tls_client_hello", text)
+                    self.assertIn("--lua-desync=fake:blob=0x160301:tcp_ts=-600000:repeats=8", text)
+                    self.assertEqual(text.count("--lua-desync=fake:"), 2)
+                    self.assertIn(f"--filter-tcp={ports}", text)
+                self.assertEqual(result.profiles_read, result.profiles_written)
+
+    def test_explicit_l7_filter_does_not_add_other_default_fakes(self):
+        _, config = self.convert_options(
+            "--filter-l7=http --dpi-desync=fake --dpi-desync-fake-http=0x474554"
+        )
+        self.assertNotIn("fake_default_tls", config)
+
+    def test_game_profile_keeps_default_tls_beside_http_and_unknown(self):
+        _, config = self.convert_options(
+            "--dpi-desync=fake --dpi-desync-any-protocol=1 "
+            "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com "
+            "--dpi-desync-fake-http=0x474554 --dpi-desync-fake-unknown=0x00",
+            ports="1024-65535", game_filter="all",
+        )
+        self.assertIn("--lua-desync=fake:blob=fake_default_tls", config)
+        self.assertEqual(config.count("--lua-desync=fake:"), 3)
 
     def alt13(self):
         return self.convert_options(
@@ -71,6 +108,14 @@ class CompatibilityTest(unittest.TestCase):
             "--dpi-desync=hostfakesplit --dpi-desync-hostfakesplit-mod=none,host=mail.ru,altorder=1"
         )
         self.assertIn("--lua-desync=zk_hostfakesplit_alt1:host=mail.ru", config)
+
+    def test_inline_lua_survives_config_editors_that_strip_quotes(self):
+        _, config = self.alt13()
+        line = next(line.strip() for line in config.splitlines() if "--lua-init=assert" in line)
+        code = line.removeprefix("--lua-init=").replace('"', "").replace("'", "")
+        lua = LuaRuntime()
+        lua.execute(code)
+        self.assertEqual(lua.eval("type(zk_hostfakesplit_alt1)"), "function")
 
     def test_initializer_survives_shell_config_and_argv_expansion(self):
         shell = shutil.which("sh")

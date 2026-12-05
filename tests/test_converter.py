@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +40,18 @@ class ConverterTest(unittest.TestCase):
             global_options, profiles = parse_batch(source / "general.bat")
             self.assertEqual([item.name for item in global_options], ["wf-tcp", "wf-udp"])
             self.assertEqual(len(profiles), 3)
+
+    def test_copy_error_identifies_existing_source_and_destination(self) -> None:
+        # Windows CopyFile2 can raise ENOENT without either filename.
+        with tempfile.TemporaryDirectory() as temp:
+            source = self.make_source(Path(temp))
+            output = Path(temp) / "result"
+            with patch("zapret_keenetic.converter.shutil.copy2", side_effect=FileNotFoundError(2, "No such file or directory")):
+                with self.assertRaises(ConversionError) as caught:
+                    convert(ConverterSettings(source=source, profile="general.bat", output=output))
+            self.assertIn(str(source.resolve() / "lists" / "list-general.txt"), str(caught.exception))
+            self.assertIn(str(output.resolve() / "lists" / "list-general.txt"), str(caught.exception))
+            self.assertIn("2", str(caught.exception))
 
     def test_gui_discovers_profiles_and_suggests_unique_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
