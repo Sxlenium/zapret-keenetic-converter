@@ -2,14 +2,14 @@
 
 **Конвертер стратегий zapret-discord-youtube для Keenetic и OpenWrt.** Выберите `.bat`-профиль Flowseal на компьютере и получите конфигурацию `nfqws2`, списки и отчёт о переносе. Для Windows есть графическое приложение; те же возможности доступны из командной строки.
 
-[Скачать для Windows](../../releases) · [Быстрый старт](#быстрый-старт) · [Возможности](#возможности-051) · [Инструкции](#документация)
+[Скачать для Windows](https://github.com/Sxlenium/zapret-keenetic-converter/releases/latest) · [Быстрый старт](#быстрый-старт) · [Возможности](#возможности-051) · [Инструкции](#документация)
 
 > [!IMPORTANT]
 > Это независимый конвертер. Он не устанавливает Flowseal на роутер и не входит в состав проектов [Flowseal](https://github.com/flowseal/zapret-discord-youtube) или [nfqws2-keenetic](https://github.com/nfqws/nfqws2-keenetic). Результат зависит от провайдера, версии nfqws2 и настроек сети. Перед установкой сохраните рабочую конфигурацию роутера.
 
 ## Быстрый старт
 
-1. Скачайте ZIP со [страницы выпусков](../../releases), распакуйте его и запустите `ZapretKeeneticConverter.exe`. Python для готовой Windows-сборки не нужен.
+1. Скачайте ZIP со [страницы выпусков](https://github.com/Sxlenium/zapret-keenetic-converter/releases/latest), распакуйте его и запустите `ZapretKeeneticConverter.exe`. Python для готовой Windows-сборки не нужен.
 2. Отдельно распакуйте [zapret-discord-youtube](https://github.com/flowseal/zapret-discord-youtube/releases). На вкладке **Конвертация** выберите его папку, затем рабочую `.bat`-стратегию, например `general (ALT13).bat`.
 3. Проверьте **WAN-интерфейс** и параметры Keenetic. Для ручного переноса нажмите **Создать конфиг** и сначала прочитайте `REPORT.md` в папке результата.
 4. Перенесите файлы [вручную](docs/USER_GUIDE_RU.md#12-копирование-на-keenetic) или через [web-интерфейс](docs/WEB_INTERFACE_RU.md). Для автоматической установки включите **Автоустановку** в нижней панели и заполните параметры на вкладке **Установка**; этот способ доступен только для Keenetic.
